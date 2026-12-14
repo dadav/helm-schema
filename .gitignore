@@ -7,3 +7,5 @@ RELEASE_NOTES.md
 
 /helm-schema
 /tests/helm-schema
+
+plans/*
