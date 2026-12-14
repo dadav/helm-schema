@@ -2,11 +2,13 @@ package schema
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -229,8 +231,10 @@ func (s *Schema) MarshalJSON() ([]byte, error) {
 		return nil, err
 	}
 
-	// Unmarshal the JSON back into the map
-	if err := json.Unmarshal(aliasJSON, &data); err != nil {
+	// Unmarshal the JSON back into the map, keeping numbers exact
+	decoder := json.NewDecoder(bytes.NewReader(aliasJSON))
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
 		return nil, err
 	}
 
@@ -1301,8 +1305,8 @@ func FixRequiredProperties(schema *Schema) error {
 }
 
 // applyRootSchemaProperties copies root-level schema properties from source to target.
-// Used for applying @schema.root annotations.
-func (s *Schema) applyRootSchemaProperties(source *Schema, valuesPath string) error {
+// Used for applying @schema.root annotations. Local $refs in source must already be resolved.
+func (s *Schema) applyRootSchemaProperties(source *Schema) error {
 	if source.Title != "" {
 		s.Title = source.Title
 	}
@@ -1310,9 +1314,6 @@ func (s *Schema) applyRootSchemaProperties(source *Schema, valuesPath string) er
 		s.Description = source.Description
 	}
 	if source.Ref != "" {
-		if err := handleSchemaRefs(source, valuesPath); err != nil {
-			return err
-		}
 		s.Ref = source.Ref
 	}
 	if len(source.Examples) > 0 {
@@ -1494,7 +1495,10 @@ func YamlToSchema(
 			if docRootSchema, _, err := GetRootSchemaFromComment(node.HeadComment); err != nil {
 				return nil, fmt.Errorf("error parsing root schema from document comment: %w", err)
 			} else if docRootSchema.HasData {
-				if err := schema.applyRootSchemaProperties(&docRootSchema, valuesPath); err != nil {
+				if err := handleSchemaRefs(&docRootSchema, valuesPath); err != nil {
+					return nil, fmt.Errorf("error resolving $ref in root schema from document comment: %w", err)
+				}
+				if err := schema.applyRootSchemaProperties(&docRootSchema); err != nil {
 					return nil, fmt.Errorf("error applying root schema from document comment: %w", err)
 				}
 				if err := docRootSchema.Validate(); err != nil {
@@ -1520,7 +1524,7 @@ func YamlToSchema(
 		schema.Properties = childSchema.Properties
 
 		// Apply root schema properties from child if they were set
-		if err := schema.applyRootSchemaProperties(childSchema, valuesPath); err != nil {
+		if err := schema.applyRootSchemaProperties(childSchema); err != nil {
 			return nil, fmt.Errorf("error applying root schema properties from child: %w", err)
 		}
 
@@ -1556,7 +1560,10 @@ func YamlToSchema(
 			}
 
 			if rootSchema.HasData {
-				if err := schema.applyRootSchemaProperties(&rootSchema, valuesPath); err != nil {
+				if err := handleSchemaRefs(&rootSchema, valuesPath); err != nil {
+					return nil, fmt.Errorf("error resolving $ref in root schema: %w", err)
+				}
+				if err := schema.applyRootSchemaProperties(&rootSchema); err != nil {
 					return nil, fmt.Errorf("error applying root schema: %w", err)
 				}
 				if err := rootSchema.Validate(); err != nil {
@@ -1617,11 +1624,8 @@ func YamlToSchema(
 				description = helmDocsPrefixRemover.ReplaceAllString(description, "")
 			}
 
-			if keyNodeSchema.Ref != "" || len(keyNodeSchema.PatternProperties) > 0 {
-				// Handle $ref in main schema and pattern properties
-				if err := handleSchemaRefs(&keyNodeSchema, valuesPath); err != nil {
-					return nil, fmt.Errorf("error resolving $ref for key %s: %w", keyNode.Value, err)
-				}
+			if err := handleSchemaRefs(&keyNodeSchema, valuesPath); err != nil {
+				return nil, fmt.Errorf("error resolving $ref for key %s: %w", keyNode.Value, err)
 			}
 
 			if keyNodeSchema.ConstFromValue {
@@ -1757,44 +1761,10 @@ func YamlToSchema(
 					}
 				} else if valueNode.Kind == yaml.SequenceNode && keyNodeSchema.Items == nil {
 					// If the value is a sequence, but no items are predefined
-					seqSchema := NewSchema("")
-
-					for _, itemNode := range valueNode.Content {
-						if itemNode.Kind == yaml.ScalarNode {
-							itemNodeType, err := typeFromTag(itemNode.Tag)
-							if err != nil {
-								return nil, fmt.Errorf("error inferring type for array item: %w", err)
-							}
-							seqSchema.AnyOf = append(seqSchema.AnyOf, NewSchema(itemNodeType[0]))
-						} else {
-							itemRequiredProperties := []string{}
-							itemSchema, err := YamlToSchema(valuesPath, itemNode, keepFullComment, helmDocsCompatibilityMode, dontRemoveHelmDocsPrefix, dontAddGlobal, skipAutoGeneration, &itemRequiredProperties)
-							if err != nil {
-								return nil, err
-							}
-
-							itemSchema.Required.Strings = append(itemSchema.Required.Strings, itemRequiredProperties...)
-
-							if !skipAutoGeneration.AdditionalProperties && itemNode.Kind == yaml.MappingNode && (!itemSchema.HasData || itemSchema.AdditionalProperties == nil) {
-								itemSchema.AdditionalProperties = new(bool)
-							}
-
-							seqSchema.AnyOf = append(seqSchema.AnyOf, itemSchema)
-						}
+					seqSchema, err := inferSequenceItemsSchema(valuesPath, valueNode, keyNode.Value, keepFullComment, helmDocsCompatibilityMode, dontRemoveHelmDocsPrefix, dontAddGlobal, skipAutoGeneration)
+					if err != nil {
+						return nil, err
 					}
-					seen := make(map[string]bool)
-					unique := make([]*Schema, 0, len(seqSchema.AnyOf))
-					for _, itemSchema := range seqSchema.AnyOf {
-						serialized, err := json.Marshal(itemSchema)
-						if err != nil {
-							return nil, fmt.Errorf("error serializing inferred array item for key %s: %w", keyNode.Value, err)
-						}
-						if !seen[string(serialized)] {
-							seen[string(serialized)] = true
-							unique = append(unique, itemSchema)
-						}
-					}
-					seqSchema.AnyOf = unique
 					keyNodeSchema.Items = seqSchema
 
 					// Because the `required` field isn't valid jsonschema (but just a helper boolean)
@@ -1811,6 +1781,74 @@ func YamlToSchema(
 	}
 
 	return schema, nil
+}
+
+// inferSequenceItemsSchema infers an items schema from the item nodes of a YAML sequence.
+// Aliases are resolved and nested sequences are inferred recursively.
+func inferSequenceItemsSchema(
+	valuesPath string,
+	sequenceNode *yaml.Node,
+	keyName string,
+	keepFullComment bool,
+	helmDocsCompatibilityMode bool,
+	dontRemoveHelmDocsPrefix bool,
+	dontAddGlobal bool,
+	skipAutoGeneration *SkipAutoGenerationConfig,
+) (*Schema, error) {
+	seqSchema := NewSchema("")
+
+	for _, itemNode := range sequenceNode.Content {
+		if itemNode.Kind == yaml.AliasNode {
+			itemNode = itemNode.Alias
+		}
+
+		switch itemNode.Kind {
+		case yaml.ScalarNode:
+			itemNodeType, err := typeFromTag(itemNode.Tag)
+			if err != nil {
+				return nil, fmt.Errorf("error inferring type for array item: %w", err)
+			}
+			seqSchema.AnyOf = append(seqSchema.AnyOf, NewSchema(itemNodeType[0]))
+		case yaml.SequenceNode:
+			nestedItemsSchema, err := inferSequenceItemsSchema(valuesPath, itemNode, keyName, keepFullComment, helmDocsCompatibilityMode, dontRemoveHelmDocsPrefix, dontAddGlobal, skipAutoGeneration)
+			if err != nil {
+				return nil, err
+			}
+			itemSchema := NewSchema("array")
+			itemSchema.Items = nestedItemsSchema
+			seqSchema.AnyOf = append(seqSchema.AnyOf, itemSchema)
+		default:
+			itemRequiredProperties := []string{}
+			itemSchema, err := YamlToSchema(valuesPath, itemNode, keepFullComment, helmDocsCompatibilityMode, dontRemoveHelmDocsPrefix, dontAddGlobal, skipAutoGeneration, &itemRequiredProperties)
+			if err != nil {
+				return nil, err
+			}
+
+			itemSchema.Required.Strings = append(itemSchema.Required.Strings, itemRequiredProperties...)
+
+			if !skipAutoGeneration.AdditionalProperties && itemNode.Kind == yaml.MappingNode && (!itemSchema.HasData || itemSchema.AdditionalProperties == nil) {
+				itemSchema.AdditionalProperties = new(bool)
+			}
+
+			seqSchema.AnyOf = append(seqSchema.AnyOf, itemSchema)
+		}
+	}
+
+	seen := make(map[string]bool)
+	unique := make([]*Schema, 0, len(seqSchema.AnyOf))
+	for _, itemSchema := range seqSchema.AnyOf {
+		serialized, err := json.Marshal(itemSchema)
+		if err != nil {
+			return nil, fmt.Errorf("error serializing inferred array item for key %s: %w", keyName, err)
+		}
+		if !seen[string(serialized)] {
+			seen[string(serialized)] = true
+			unique = append(unique, itemSchema)
+		}
+	}
+	seqSchema.AnyOf = unique
+
+	return seqSchema, nil
 }
 
 func helmDocsTypeToSchemaType(helmDocsType string) (StringOrArrayOfString, error) {
@@ -1866,7 +1904,8 @@ func decodeNodeValue(node *yaml.Node) (interface{}, error) {
 	return value, nil
 }
 
-// handleSchemaRefs processes and resolves JSON Schema references ($ref) within a schema.
+// handleSchemaRefs processes and resolves JSON Schema references ($ref) within an
+// annotation schema, including nested schema-bearing keywords.
 // It handles both direct schema references and references within patternProperties.
 // For each reference:
 // - If it's a relative file path, it attempts to load and parse the referenced schema
@@ -1880,18 +1919,23 @@ func decodeNodeValue(node *yaml.Node) (interface{}, error) {
 // Returns:
 //   - An error if the reference cannot be resolved, or nil on success
 func handleSchemaRefs(schema *Schema, valuesPath string) error {
+	if schema == nil {
+		return nil
+	}
+	// Nested schemas are resolved before the schema's own $ref so that content
+	// loaded from referenced files is never traversed, which prevents loops
+	// between files that reference each other.
+	if err := handleNestedSchemaRefs(schema, valuesPath); err != nil {
+		return err
+	}
+
 	// Handle main schema $ref
-	if schema.Ref != "" {
+	if isLocalFileRef(schema.Ref) {
 		fileRef, jsonPointer, hasJSONPointer := strings.Cut(schema.Ref, "#")
-		if fileRef == "" {
-			return nil
-		}
 
 		relFilePath, err := util.IsRelativeFile(valuesPath, fileRef)
 		if err != nil {
-			// Not a relative file path, may be handled elsewhere
-			log.Debug(err)
-			return nil
+			return fmt.Errorf("failed to resolve local $ref %q from %s: %w", schema.Ref, valuesPath, err)
 		}
 
 		var relSchema Schema
@@ -1946,17 +1990,116 @@ func handleSchemaRefs(schema *Schema, valuesPath string) error {
 		schema.HasData = true
 	}
 
-	// Handle $ref in pattern properties
-	if schema.PatternProperties != nil {
-		for pattern, subSchema := range schema.PatternProperties {
-			if subSchema.Ref != "" {
-				if err := handleSchemaRefs(subSchema, valuesPath); err != nil {
-					return fmt.Errorf("failed to resolve $ref in patternProperties[%s]: %w", pattern, err)
-				}
-				schema.PatternProperties[pattern] = subSchema // Update the original schema in the map
+	return nil
+}
+
+// handleNestedSchemaRefs resolves local $refs in the subschemas of an annotation
+// schema. Values of non-schema keywords such as default, examples, or enum are
+// user data and are not inspected.
+func handleNestedSchemaRefs(schema *Schema, valuesPath string) error {
+	for _, keyword := range []struct {
+		name    string
+		schemas map[string]*Schema
+	}{
+		{"properties", schema.Properties},
+		{"patternProperties", schema.PatternProperties},
+		{"definitions", schema.Definitions},
+	} {
+		for _, name := range slices.Sorted(maps.Keys(keyword.schemas)) {
+			if err := handleSchemaRefs(keyword.schemas[name], valuesPath); err != nil {
+				return fmt.Errorf("failed to resolve $ref in %s[%s]: %w", keyword.name, name, err)
 			}
 		}
 	}
 
+	for _, keyword := range []struct {
+		name    string
+		schemas []*Schema
+	}{
+		{"allOf", schema.AllOf},
+		{"anyOf", schema.AnyOf},
+		{"oneOf", schema.OneOf},
+	} {
+		for i, subSchema := range keyword.schemas {
+			if err := handleSchemaRefs(subSchema, valuesPath); err != nil {
+				return fmt.Errorf("failed to resolve $ref in %s[%d]: %w", keyword.name, i, err)
+			}
+		}
+	}
+
+	for _, keyword := range []struct {
+		name   string
+		schema *Schema
+	}{
+		{"items", schema.Items},
+		{"contains", schema.Contains},
+		{"propertyNames", schema.PropertyNames},
+		{"if", schema.If},
+		{"then", schema.Then},
+		{"else", schema.Else},
+		{"not", schema.Not},
+	} {
+		if err := handleSchemaRefs(keyword.schema, valuesPath); err != nil {
+			return fmt.Errorf("failed to resolve $ref in %s: %w", keyword.name, err)
+		}
+	}
+
+	var err error
+	if schema.AdditionalProperties, err = handleRawSchemaRefs(schema.AdditionalProperties, valuesPath); err != nil {
+		return fmt.Errorf("failed to resolve $ref in additionalProperties: %w", err)
+	}
+	if schema.AdditionalItems, err = handleRawSchemaRefs(schema.AdditionalItems, valuesPath); err != nil {
+		return fmt.Errorf("failed to resolve $ref in additionalItems: %w", err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(schema.Dependencies)) {
+		if schema.Dependencies[name], err = handleRawSchemaRefs(schema.Dependencies[name], valuesPath); err != nil {
+			return fmt.Errorf("failed to resolve $ref in dependencies[%s]: %w", name, err)
+		}
+	}
 	return nil
+}
+
+// handleRawSchemaRefs resolves local $refs in a keyword value that may be a
+// boolean, a typed schema, or a schema decoded as a generic map. Generic maps
+// are only converted to a Schema when they contain a local file reference.
+func handleRawSchemaRefs(value interface{}, valuesPath string) (interface{}, error) {
+	switch v := value.(type) {
+	case *Schema:
+		return v, handleSchemaRefs(v, valuesPath)
+	case Schema:
+		err := handleSchemaRefs(&v, valuesPath)
+		return v, err
+	case map[string]interface{}:
+		hasLocalRef := false
+		copySchemaValue(v, func(ref string) string {
+			hasLocalRef = hasLocalRef || isLocalFileRef(ref)
+			return ref
+		})
+		if !hasLocalRef {
+			return v, nil
+		}
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		var converted Schema
+		if err := json.Unmarshal(encoded, &converted); err != nil {
+			return nil, err
+		}
+		return &converted, handleSchemaRefs(&converted, valuesPath)
+	}
+	return value, nil
+}
+
+// isLocalFileRef reports whether ref points to a relative local file, as
+// opposed to an internal pointer, an absolute path, or a URL.
+func isLocalFileRef(ref string) bool {
+	fileRef, _, _ := strings.Cut(ref, "#")
+	return fileRef != "" && !filepath.IsAbs(fileRef) && !isRemoteSchemaRef(fileRef)
+}
+
+// isRemoteSchemaRef reports whether ref names a URL instead of a local file.
+func isRemoteSchemaRef(ref string) bool {
+	parsed, err := url.Parse(ref)
+	return err == nil && (parsed.Scheme != "" || parsed.Host != "")
 }

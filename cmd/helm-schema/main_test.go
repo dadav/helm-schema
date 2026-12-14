@@ -955,7 +955,8 @@ func TestCompileFinalSchema(t *testing.T) {
 			"ext": {"$ref": "https://example.com/schemas/thing.json"}
 		}
 	}`)
-	assert.NoError(t, compileFinalSchema(valid), "valid schema with external ref must compile")
+	_, err := compileFinalSchema(valid)
+	assert.NoError(t, err, "valid schema with external ref must compile")
 
 	// Dangling internal $ref must fail compilation.
 	dangling := []byte(`{
@@ -965,7 +966,8 @@ func TestCompileFinalSchema(t *testing.T) {
 			"broken": {"$ref": "#/definitions/doesNotExist"}
 		}
 	}`)
-	assert.Error(t, compileFinalSchema(dangling), "dangling internal $ref must fail compilation")
+	_, err = compileFinalSchema(dangling)
+	assert.Error(t, err, "dangling internal $ref must fail compilation")
 }
 
 func TestExec_DependencyBooleanConditionMatchesKey(t *testing.T) {

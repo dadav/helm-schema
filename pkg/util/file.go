@@ -44,7 +44,11 @@ func PrefixFirstYamlDocument(line, file string) error {
 	if err != nil {
 		return err
 	}
+	return os.WriteFile(file, PrefixFirstYamlDocumentContent(line, content), perm)
+}
 
+// PrefixFirstYamlDocumentContent returns content with line inserted at the beginning of its first YAML document
+func PrefixFirstYamlDocumentContent(line string, content []byte) []byte {
 	eol := "\n"
 	if len(content) >= 2 && content[len(content)-2] == '\r' && content[len(content)-1] == '\n' {
 		eol = "\r\n"
@@ -57,8 +61,7 @@ func PrefixFirstYamlDocument(line, file string) error {
 		line = documentStart + line
 	}
 
-	newContent := line + eol + string(content)
-	return os.WriteFile(file, []byte(newContent), perm)
+	return []byte(line + eol + string(content))
 }
 
 // RemoveCommentsFromYaml tries to remove comments if they contain valid yaml

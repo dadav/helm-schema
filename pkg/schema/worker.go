@@ -13,11 +13,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Result.SchemaReference is an editor reference that still has to be prefixed to
+// ValuesPath. It is only set when writing is deferred until values validation succeeded.
 type Result struct {
 	ChartPath         string
 	ValuesPath        string
 	Chart             *chart.ChartFile
 	Schema            Schema
+	Values            any
+	ValuesPaths       []string
+	SchemaReference   string
 	Errors            []error
 	PreExistingSchema bool
 }
@@ -31,6 +36,7 @@ type WorkerOptions struct {
 	DontRemoveHelmDocsPrefix  bool
 	DontAddGlobal             bool
 	Annotate                  bool
+	ValidateValues            bool
 	ValueFileNames            []string
 	SkipAutoGenerationConfig  *SkipAutoGenerationConfig
 	OutFile                   string
@@ -115,7 +121,9 @@ func Worker(options WorkerOptions, queue <-chan string, results chan<- Result) {
 					continue
 				}
 				schemaRef := "# yaml-language-server: $schema=" + filepath.ToSlash(relativePath)
-				if err := util.PrefixFirstYamlDocument(schemaRef, valuesPath); err != nil {
+				if options.ValidateValues {
+					result.SchemaReference = schemaRef
+				} else if err := util.PrefixFirstYamlDocument(schemaRef, valuesPath); err != nil {
 					result.Errors = append(result.Errors, err)
 					results <- result
 					continue
@@ -137,6 +145,10 @@ func Worker(options WorkerOptions, queue <-chan string, results chan<- Result) {
 				result.Errors = append(result.Errors, err)
 				break
 			}
+			if currentValuesPath == valuesPath && result.SchemaReference != "" {
+				// Generate the same schema as if the deferred reference had already been written.
+				currentContent = util.PrefixFirstYamlDocumentContent(result.SchemaReference, currentContent)
+			}
 
 			if options.Uncomment {
 				// Remove comments from valid yaml before parsing.
@@ -147,14 +159,13 @@ func Worker(options WorkerOptions, queue <-chan string, results chan<- Result) {
 				}
 			}
 
-			var currentValues yaml.Node
-			err = yaml.Unmarshal(currentContent, &currentValues)
+			currentValues, err := parseValuesDocument(currentValuesPath, currentContent)
 			if err != nil {
 				result.Errors = append(result.Errors, err)
 				break
 			}
 
-			mergedValues, err = mergeValuesDocuments(mergedValues, &currentValues)
+			mergedValues, err = mergeValuesDocuments(mergedValues, currentValues)
 			if err != nil {
 				result.Errors = append(result.Errors, err)
 				break
@@ -172,6 +183,17 @@ func Worker(options WorkerOptions, queue <-chan string, results chan<- Result) {
 			continue
 		}
 		result.Schema = *schema
+
+		if options.ValidateValues {
+			values, err := yamlNodeToJSONValue(mergedValues)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Errorf("failed to prepare merged values of chart %s for validation: %w", chartPath, err))
+				results <- result
+				continue
+			}
+			result.Values = values
+			result.ValuesPaths = valuesPaths
+		}
 
 		results <- result
 	}

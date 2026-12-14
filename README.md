@@ -227,6 +227,7 @@ Flags:
   -m, --skip-dependencies-schema-validation   skip schema validation for dependencies by setting additionalProperties to true and removing from required
   -u, --uncomment                             consider yaml which is commented out
   -f, --value-files strings                   values filenames relative to each chart; merge all matches in the order provided (default [values.yaml])
+      --validate-values                       validate each chart's merged values against its generated schema; exit nonzero on violations without writing files
   -v, --version                               version for helm-schema
 ```
 
@@ -249,6 +250,10 @@ helm lint charts/my-app -f charts/my-app/values.prod.yaml
 Filenames are relative to each discovered chart directory. Nested maps merge recursively; later scalars and arrays replace earlier ones. Missing files are skipped. If none of the configured files exists, schema generation logs a warning with the chart path and tried filenames and treats the chart as having empty values. `--annotate` and `--add-schema-reference` skip such charts with a warning. Other file access errors still fail generation. Empty, comment-only, and top-level null files contribute an empty map. A nested `null` remains a value. Later comments replace earlier comments when present; otherwise earlier annotations are retained.
 
 YAML merge keys (`<<`) are supported, including aliases, inline mappings, sequences of mappings, and nested merges. Explicit keys override merged keys; earlier entries in a merge sequence take precedence over later entries. Merge keys themselves do not become schema properties.
+
+Merge keys and aliases are resolved within each file before the files are merged, so a merge key in a later file overrides values from earlier files while keeping their other keys.
+
+Each values file must contain a single YAML document with a mapping at the root. Generation fails with the file name and position when a file has invalid YAML, a duplicate key in the same mapping, an additional non-empty document, a list or scalar at the root, or a recursive alias. Overriding a key from an earlier file is not a duplicate.
 
 The resulting schema describes the merged configuration. To maintain different schemas for different environments, generate them separately with `-o`; Helm automatically uses only `values.schema.json` at the chart root.
 
@@ -277,7 +282,7 @@ Schemas generated inside temporary archive extraction directories are compiled a
 
 `--check` cannot be combined with `--dry-run`, `--annotate`, or `--add-schema-reference`.
 
-`--check` checks freshness, not whether your deployment values satisfy the schema. Use Helm for that second check. Keep the same helm-schema version, values-file order, and generation flags in local development, pre-commit, and CI, including `--append-newline` if used.
+`--check` checks freshness, not whether your deployment values satisfy the schema. Add `--validate-values` or use Helm for that second check. Keep the same helm-schema version, values-file order, and generation flags in local development, pre-commit, and CI, including `--append-newline` if used.
 
 After installing Helm and a pinned helm-schema release in CI, use these steps for a chart with dependencies:
 
@@ -295,6 +300,25 @@ After installing Helm and a pinned helm-schema release in CI, use these steps fo
 Commit `Chart.lock` for reproducible dependency builds. For charts without dependencies, omit the dependency-build step and `-K`. To validate an environment override, pass its `-f` argument to both Helm commands and use the corresponding values-file list for generation and checking.
 
 If a schema is stale, regenerate locally with the same flags and commit the updated `values.schema.json`. Archive extraction errors fail the command before schemas or values files are modified; replace corrupt dependency archives before retrying.
+
+### Values validation
+
+Use `--validate-values` to validate each chart's merged values against the schema generated for it. The flag is off by default.
+
+```sh
+helm-schema -c charts/my-app -f values.yaml,values.prod.yaml --validate-values
+```
+
+For a values file with `replicas: 1` and the annotation `minimum: 10`, the command fails with the chart name, the merged files, the property path, and the violated rule:
+
+```text
+Values of chart my-app (charts/my-app/Chart.yaml) merged from [charts/my-app/values.yaml, charts/my-app/values.prod.yaml] violate the generated schema:
+  /replicas: minimum: got 1, want 10 (schema /properties/replicas/minimum)
+```
+
+If any chart has invalid values, the command exits nonzero before writing schema files. With `--add-schema-reference`, the editor reference is only added to the values file after all charts passed validation. The flag can be combined with `--check` and `--dry-run`, which still leave all files unchanged. It cannot be combined with `--annotate`.
+
+Validation runs offline. External `$ref` URLs are not downloaded and accept any value, so Helm may still report violations of remote schemas. Each generated chart, including dependency charts, is validated with its own values files. Dependency schemas reused with `-K` are not validated.
 
 ## Annotations
 
@@ -1151,7 +1175,11 @@ namespace:
 The value must be an URI or relative file.
 
 Relative files are imported on creation time. If you update the referenced file, you need
-to run helm-schema again.
+to run helm-schema again. Relative files are also resolved inside nested annotation keywords
+such as `items`, `properties`, `additionalProperties`, `allOf`/`anyOf`/`oneOf`, `not`, and
+`definitions`, but not inside values like `default` or `examples`. References inside an
+imported file are kept as-is. A missing or unreadable relative file fails generation with the
+resolved path. Internal references such as `#/definitions/port` and URLs are kept as-is.
 
 **foo.json:**
 

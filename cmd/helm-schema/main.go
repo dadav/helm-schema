@@ -15,6 +15,7 @@ import (
 	"github.com/dadav/helm-schema/pkg/chart"
 	"github.com/dadav/helm-schema/pkg/chart/searching"
 	"github.com/dadav/helm-schema/pkg/schema"
+	"github.com/dadav/helm-schema/pkg/util"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -242,20 +243,55 @@ func (stubURLLoader) Load(_ string) (any, error) {
 // compileFinalSchema compiles the serialized final schema against Draft 7 to
 // verify it is structurally valid and that all internal $refs resolve. External
 // refs are stubbed via stubURLLoader.
-func compileFinalSchema(jsonStr []byte) error {
+func compileFinalSchema(jsonStr []byte) (*jsonschema.Schema, error) {
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(jsonStr))
 	if err != nil {
-		return fmt.Errorf("failed to parse generated schema: %w", err)
+		return nil, fmt.Errorf("failed to parse generated schema: %w", err)
 	}
 	c := jsonschema.NewCompiler()
 	c.UseLoader(stubURLLoader{})
 	if err := c.AddResource("values.schema.json", doc); err != nil {
-		return fmt.Errorf("failed to add generated schema: %w", err)
+		return nil, fmt.Errorf("failed to add generated schema: %w", err)
 	}
-	if _, err := c.Compile("values.schema.json"); err != nil {
-		return fmt.Errorf("generated schema is not valid: %w", err)
+	compiled, err := c.Compile("values.schema.json")
+	if err != nil {
+		return nil, fmt.Errorf("generated schema is not valid: %w", err)
 	}
-	return nil
+	return compiled, nil
+}
+
+// valuesViolations validates merged values against a compiled schema and
+// returns one "<instance path>: <violated rule>" line per reported violation.
+func valuesViolations(compiled *jsonschema.Schema, values any) ([]string, error) {
+	err := compiled.Validate(values)
+	if err == nil {
+		return nil, nil
+	}
+	var validationErr *jsonschema.ValidationError
+	if !errors.As(err, &validationErr) {
+		return nil, fmt.Errorf("failed to validate values: %w", err)
+	}
+	var violations []string
+	for _, unit := range validationErr.BasicOutput().Errors {
+		if unit.Error == nil {
+			continue
+		}
+		path := unit.InstanceLocation
+		if path == "" {
+			path = "/"
+		}
+		violations = append(violations, fmt.Sprintf("%s: %s (schema %s)", path, unit.Error.String(), unit.KeywordLocation))
+	}
+	if len(violations) == 0 {
+		violations = append(violations, validationErr.Error())
+	}
+	return violations, nil
+}
+
+type finalSchemaOutput struct {
+	result   *schema.Result
+	resultID string
+	jsonStr  []byte
 }
 
 func exec(cmd *cobra.Command, _ []string) error {
@@ -281,6 +317,10 @@ func exec(cmd *cobra.Command, _ []string) error {
 	annotate := viper.GetBool("annotate")
 	keepExistingDepSchemas := viper.GetBool("keep-existing-dep-schemas")
 	check := viper.GetBool("check")
+	validateValues := viper.GetBool("validate-values")
+	if validateValues && annotate {
+		return errors.New("--validate-values cannot be combined with --annotate")
+	}
 	if check {
 		if dryRun {
 			return errors.New("--check cannot be combined with --dry-run")
@@ -397,6 +437,7 @@ func exec(cmd *cobra.Command, _ []string) error {
 				DontRemoveHelmDocsPrefix:  dontRemoveHelmDocsPrefix,
 				DontAddGlobal:             dontAddGlobal,
 				Annotate:                  annotate,
+				ValidateValues:            validateValues,
 				ValueFileNames:            valueFileNames,
 				SkipAutoGenerationConfig:  skipConfig,
 				OutFile:                   outFile,
@@ -473,6 +514,8 @@ func exec(cmd *cobra.Command, _ []string) error {
 
 	chartIDToResult := make(map[string]*schema.Result)
 	staleFound := false
+	valuesInvalid := false
+	var outputs []finalSchemaOutput
 
 	for _, result := range results {
 		resultID := graph.IDByPath[result.ChartPath]
@@ -659,12 +702,32 @@ func exec(cmd *cobra.Command, _ []string) error {
 		// Compile the final merged schema against Draft 7 to catch structurally
 		// invalid output and broken internal $refs. External refs are stubbed so
 		// compilation stays hermetic.
-		if err := compileFinalSchema(jsonStr); err != nil {
+		compiled, err := compileFinalSchema(jsonStr)
+		if err != nil {
 			log.Errorf("Generated schema for chart %s is invalid: %s", result.Chart.Name, err)
 			foundErrors = true
 			continue
 		}
 
+		if validateValues {
+			violations, err := valuesViolations(compiled, result.Values)
+			if err != nil {
+				log.Errorf("Failed to validate values of chart %s (%s): %s", result.Chart.Name, result.ChartPath, err)
+				valuesInvalid = true
+			} else if len(violations) > 0 {
+				log.Errorf("Values of chart %s (%s) merged from [%s] violate the generated schema:\n  %s", result.Chart.Name, result.ChartPath, strings.Join(result.ValuesPaths, ", "), strings.Join(violations, "\n  "))
+				valuesInvalid = true
+			}
+		}
+
+		outputs = append(outputs, finalSchemaOutput{result: result, resultID: resultID, jsonStr: jsonStr})
+	}
+	if valuesInvalid {
+		return errors.New("values do not satisfy the generated schema; no files were written")
+	}
+
+	for _, output := range outputs {
+		result, resultID, jsonStr := output.result, output.resultID, output.jsonStr
 		if check {
 			// Archived charts only have temporary generated output; changes to their
 			// schemas are checked through the persistent parent schema instead.
@@ -686,6 +749,13 @@ func exec(cmd *cobra.Command, _ []string) error {
 			}
 		} else {
 			chartBasePath := filepath.Dir(result.ChartPath)
+			if result.SchemaReference != "" {
+				if err := util.PrefixFirstYamlDocument(result.SchemaReference, result.ValuesPath); err != nil {
+					log.Errorf("Failed to add schema reference to %s for chart %s: %s", result.ValuesPath, result.Chart.Name, err)
+					foundErrors = true
+					continue
+				}
+			}
 			if err := os.WriteFile(filepath.Join(chartBasePath, outFile), jsonStr, 0o644); err != nil {
 				log.Errorf("Failed to write %s for chart %s: %s", outFile, result.Chart.Name, err)
 				foundErrors = true
