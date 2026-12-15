@@ -1670,7 +1670,7 @@ func YamlToSchema(
 			// only validate or default if $ref is not set
 			if keyNodeSchema.Ref == "" {
 
-				if !skipAutoGeneration.AdditionalProperties && valueNode.Kind == yaml.MappingNode &&
+				if !skipAutoGeneration.AdditionalProperties && valueNode.Kind == yaml.MappingNode && len(valueNode.Content) > 0 &&
 					(!keyNodeSchema.HasData || keyNodeSchema.AdditionalProperties == nil) {
 					keyNodeSchema.AdditionalProperties = new(bool)
 				}
@@ -1826,7 +1826,7 @@ func inferSequenceItemsSchema(
 
 			itemSchema.Required.Strings = append(itemSchema.Required.Strings, itemRequiredProperties...)
 
-			if !skipAutoGeneration.AdditionalProperties && itemNode.Kind == yaml.MappingNode && (!itemSchema.HasData || itemSchema.AdditionalProperties == nil) {
+			if !skipAutoGeneration.AdditionalProperties && itemNode.Kind == yaml.MappingNode && len(itemNode.Content) > 0 && (!itemSchema.HasData || itemSchema.AdditionalProperties == nil) {
 				itemSchema.AdditionalProperties = new(bool)
 			}
 

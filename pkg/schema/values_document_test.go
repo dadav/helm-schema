@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -262,4 +263,51 @@ func TestHandleSchemaRefsDoesNotFollowRefsInsideReferencedFiles(t *testing.T) {
 	loaded := &Schema{Ref: "a.json"}
 	require.NoError(t, handleSchemaRefs(loaded, filepath.Join(root, "values.yaml")))
 	assert.Equal(t, "b.json", loaded.Properties["b"].Ref)
+}
+
+func TestYamlToSchemaLeavesEmptyMapsOpen(t *testing.T) {
+	values := `affinity: {}
+image:
+  repository: nginx
+emptyItems: [{}]
+filledItems: [{name: a}]
+# @schema
+# additionalProperties: false
+# @schema
+locked: {}
+# @schema
+# additionalProperties: true
+# @schema
+open:
+  key: value
+`
+	generated, err := generateSchemaFromValuesFile(t, t.TempDir(), values)
+	require.NoError(t, err)
+
+	additionalProperties := func(schema *Schema) string {
+		t.Helper()
+		if schema.AdditionalProperties == nil {
+			return "unset"
+		}
+		output, err := json.Marshal(schema.AdditionalProperties)
+		require.NoError(t, err)
+		return string(output)
+	}
+
+	affinity := generated.Properties["affinity"]
+	assert.Equal(t, StringOrArrayOfString{"object"}, affinity.Type)
+	assert.Equal(t, "unset", additionalProperties(affinity))
+	assert.Equal(t, "false", additionalProperties(generated.Properties["image"]))
+
+	emptyItems := generated.Properties["emptyItems"].Items
+	require.Len(t, emptyItems.AnyOf, 1)
+	assert.Equal(t, StringOrArrayOfString{"object"}, emptyItems.AnyOf[0].Type)
+	assert.Equal(t, "unset", additionalProperties(emptyItems.AnyOf[0]))
+
+	filledItems := generated.Properties["filledItems"].Items
+	require.Len(t, filledItems.AnyOf, 1)
+	assert.Equal(t, "false", additionalProperties(filledItems.AnyOf[0]))
+
+	assert.Equal(t, "false", additionalProperties(generated.Properties["locked"]))
+	assert.Equal(t, "true", additionalProperties(generated.Properties["open"]))
 }

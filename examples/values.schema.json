@@ -12,7 +12,6 @@
       "additionalProperties": true,
       "properties": {
         "conf": {
-          "additionalProperties": false,
           "examples": [
             "API_PROVIDER_ONE: api-key-x",
             "EMAIL_ADMIN: admin@example.org"
@@ -47,7 +46,6 @@
           "type": "boolean"
         },
         "env": {
-          "additionalProperties": false,
           "description": "Environment variables. If you want to provide auto-completion to the user",
           "properties": {
             "ADMIN_EMAIL": {
