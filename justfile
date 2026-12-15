@@ -87,11 +87,11 @@ set-version version:
 
     sed -i -E 's/^var version string = ".*"$/var version string = "{{version}}"/' cmd/helm-schema/version.go
     sed -i -E 's/^version: ".*"$/version: "{{version}}"/' plugin.yaml
-    sed -i -E 's/^rev: .*$/rev: {{version}}/' .pre-commit-config.yaml
+    sed -i -E 's/^([[:space:]]*)rev: .*$/\1rev: {{version}}/' .pre-commit-config.yaml
 
     grep -qx 'var version string = "{{version}}"' cmd/helm-schema/version.go
     grep -qx 'version: "{{version}}"' plugin.yaml
-    grep -qx 'rev: {{version}}' .pre-commit-config.yaml
+    grep -qxE '[[:space:]]*rev: {{version}}' .pre-commit-config.yaml
 
 # Create and push a release tag. Example: just release 0.24.0
 release version:
