@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -233,11 +235,46 @@ func conditionTargets(graph *chart.Graph, parentID string, depIndex int, prefix 
 // final-schema compilation stays hermetic: no network access and no dependency
 // on external schema files existing. It still lets the compiler catch
 // structurally invalid output and broken internal refs.
-type stubURLLoader struct{}
+type stubURLLoader map[string]any
 
-func (stubURLLoader) Load(_ string) (any, error) {
-	// `true` is a valid JSON Schema that matches everything.
-	return true, nil
+func (l stubURLLoader) Load(_ string) (any, error) {
+	// The stub only holds empty schemas, which match everything.
+	return map[string]any(l), nil
+}
+
+var (
+	// arrayPointer matches a JSON pointer that indexes into an array keyword.
+	arrayPointer     = regexp.MustCompile(`/(allOf|anyOf|oneOf|prefixItems)/\d`)
+	pointerUnescaper = strings.NewReplacer("~1", "/", "~0", "~")
+)
+
+// addPointers adds an empty schema to the stub at every JSON pointer that a $ref
+// with a URL names, so that the pointer resolves. Pointers into arrays are left
+// out, as the stub only holds objects.
+func (l stubURLLoader) addPointers(node any) {
+	switch node := node.(type) {
+	case map[string]any:
+		ref, _ := node["$ref"].(string)
+		address, fragment, _ := strings.Cut(ref, "#")
+		pointer, _ := url.PathUnescape(fragment)
+		if address != "" && strings.HasPrefix(pointer, "/") && !arrayPointer.MatchString(pointer) {
+			target := map[string]any(l)
+			for _, token := range strings.Split(pointer[1:], "/") {
+				token = pointerUnescaper.Replace(token)
+				if target[token] == nil {
+					target[token] = map[string]any{}
+				}
+				target = target[token].(map[string]any)
+			}
+		}
+		for _, child := range node {
+			l.addPointers(child)
+		}
+	case []any:
+		for _, child := range node {
+			l.addPointers(child)
+		}
+	}
 }
 
 // compileFinalSchema compiles the serialized final schema against Draft 7 to
@@ -248,8 +285,10 @@ func compileFinalSchema(jsonStr []byte) (*jsonschema.Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse generated schema: %w", err)
 	}
+	stub := stubURLLoader{}
+	stub.addPointers(doc)
 	c := jsonschema.NewCompiler()
-	c.UseLoader(stubURLLoader{})
+	c.UseLoader(stub)
 	if err := c.AddResource("values.schema.json", doc); err != nil {
 		return nil, fmt.Errorf("failed to add generated schema: %w", err)
 	}

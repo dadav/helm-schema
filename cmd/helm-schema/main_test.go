@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/dadav/helm-schema/pkg/schema"
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -968,6 +969,32 @@ func TestCompileFinalSchema(t *testing.T) {
 	}`)
 	_, err = compileFinalSchema(dangling)
 	assert.Error(t, err, "dangling internal $ref must fail compilation")
+}
+
+func TestCompileFinalSchema_RefFragments(t *testing.T) {
+	// The stub holds every pointer looked up in an external document: two in one
+	// document, one below another, escaped ones and an empty one. The internal
+	// ref to "#/not" must not end up in it.
+	compiled, err := compileFinalSchema([]byte(`{
+		"$schema": "http://json-schema.org/draft-07/schema#",
+		"not": {"required": ["forbidden"]},
+		"properties": {
+			"a": {"$ref": "https://example.com/thing.json#/definitions/duration"},
+			"b": {"$ref": "https://example.com/thing.json#/definitions/duration/properties/unit"},
+			"c": {"$ref": "other.json#/$defs/a~1b~0c%20d"},
+			"d": {"$ref": "https://example.com/thing.json#"},
+			"e": {"$ref": "https://example.com/plain.json"},
+			"f": {"anyOf": [{"$ref": "https://example.com/thing.json#/definitions/inAnyOf"}]},
+			"g": {"$ref": "#/not"}
+		}
+	}`))
+	require.NoError(t, err)
+	assert.NoError(t, compiled.Validate(map[string]any{"a": "30s", "b": "s", "c": 1, "d": 2, "e": 3, "f": 4}))
+
+	// A pointer into an array is still not found, and does not break the stub.
+	_, err = compileFinalSchema([]byte(`{"properties": {"a": {"$ref": "https://example.com/thing.json#/oneOf/0"}}}`))
+	var notFound *jsonschema.JSONPointerNotFoundError
+	assert.ErrorAs(t, err, &notFound)
 }
 
 func TestExec_DependencyBooleanConditionMatchesKey(t *testing.T) {
